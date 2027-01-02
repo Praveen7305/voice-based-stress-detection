@@ -11,6 +11,7 @@ import streamlit as st
 from features import (
     AudioValidationError,
     decode_to_wav_bytes,
+    encode_mono_wav,
     extract_features_from_array,
     load_and_trim_audio,
 )
@@ -28,8 +29,12 @@ st.set_page_config(
 def load_model_artifact(model_path: Path, mtime: float) -> dict:
     return joblib.load(model_path)
 @st.cache_data(show_spinner=False)
-def prepare_audio(wav_bytes: bytes, audio_name: str) -> tuple[int, np.ndarray]:
-    sr, _, y_voice = load_and_trim_audio(io.BytesIO(wav_bytes), filename=audio_name)
+def prepare_audio(
+    wav_bytes: bytes, audio_name: str, close_mic_only: bool
+) -> tuple[int, np.ndarray]:
+    sr, _, y_voice = load_and_trim_audio(
+        io.BytesIO(wav_bytes), filename=audio_name, close_mic_only=close_mic_only
+    )
     return sr, y_voice
 
 
@@ -72,11 +77,23 @@ def main() -> None:
             "Choose an audio file (WAV, MP3, M4A, OGG, FLAC, AAC, WMA, OPUS, WEBM, etc.)",
             type=None,
         )
+        close_mic_only = st.checkbox(
+            "Close-mic filter (ignore distant/outside audio)",
+            value=False,
+            help="Enable for distant/noisy recordings; leave unchecked for quiet studio files.",
+        )
         if uploaded is not None:
             audio_bytes = uploaded.getvalue()
             audio_name = uploaded.name
     else:
+        st.caption(
+            "Speak **very close to the microphone**. Outside and distant background sounds are filtered out."
+        )
         recorded = st.audio_input("Record your voice")
+        close_mic_only = st.checkbox(
+            "Close-mic only (ignore outside & background audio)",
+            value=True,
+        )
         if recorded is not None:
             audio_bytes = recorded.getvalue()
             audio_name = "microphone_recording.wav"
@@ -89,7 +106,7 @@ def main() -> None:
 
     try:
         wav_bytes = decode_to_wav_bytes(audio_bytes, filename=audio_name)
-        sr, y_voice = prepare_audio(wav_bytes, audio_name)
+        sr, y_voice = prepare_audio(wav_bytes, audio_name, close_mic_only)
     except AudioValidationError as err:
         message = str(err)
         if (
@@ -100,19 +117,21 @@ def main() -> None:
             or "could not read" in message.lower()
             or "valid audio" in message.lower()
         ):
-            st.error(
-                "**No voice detected.** "
-                "Please record or upload audible close-range speech."
-            )
+            st.error(f"**No close-range voice detected.** {message}")
         else:
             st.error(message)
         return
 
+    st.caption("Filtered close-mic voice preview (outside noise removed):")
+    st.audio(encode_mono_wav(y_voice, sr), format="audio/wav")
+
     if st.button("Analyze", type="primary"):
         try:
-            feats = extract_features_from_array(y_voice, sr)
+            feats = extract_features_from_array(
+                y_voice, sr, close_mic_only=close_mic_only
+            )
         except AudioValidationError as err:
-            st.error(f"No voice detected: {err}")
+            st.error(f"No close-range voice detected: {err}")
             return
 
         X_input = pd.DataFrame([feats])[feature_names]

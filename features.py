@@ -301,15 +301,74 @@ def reduce_background_noise(y: np.ndarray, sr: int) -> np.ndarray:
     if cleaned.size < len(y):
         cleaned = np.pad(cleaned, (0, len(y) - cleaned.size))
 
+    # Preserve speech signal level while preventing clipping.
+    raw_peak = float(np.max(np.abs(y)))
     cleaned_peak = float(np.max(np.abs(cleaned)))
     if cleaned_peak > 1e-8:
-        return cleaned / max(1.0, cleaned_peak)
+        scale = min(1.0, raw_peak / cleaned_peak) if raw_peak > 1e-8 else 1.0
+        return np.clip(cleaned * scale, -1.0, 1.0)
     return np.zeros_like(y)
+
+
+def gate_close_speaker(
+    y: np.ndarray,
+    sr: int,
+    close_mic_only: bool = False,
+    frame_sec: float = 0.025,
+    hop_sec: float = 0.010,
+) -> np.ndarray:
+    """Suppress distant/background segments quieter than the primary close speaker."""
+    frame_len = max(64, int(frame_sec * sr))
+    hop_len = max(32, int(hop_sec * sr))
+    if len(y) < frame_len:
+        return y
+
+    starts = range(0, len(y) - frame_len + 1, hop_len)
+    rms_frames = np.array(
+        [np.sqrt(np.mean(y[s : s + frame_len] ** 2)) for s in starts],
+        dtype=np.float64,
+    )
+    if rms_frames.size == 0:
+        return y
+
+    peak_rms = float(np.percentile(rms_frames, 95))
+    noise_floor = float(np.percentile(rms_frames, 20))
+    rel_ratio = 0.22 if close_mic_only else 0.10
+    abs_floor = 0.012 if close_mic_only else 5e-4
+    threshold = max(peak_rms * rel_ratio, noise_floor * 2.2, abs_floor)
+
+    active = rms_frames >= threshold
+    if not np.any(active):
+        return np.zeros_like(y)
+
+    # Hangover of 3 frames (~30 ms) prevents chopping off natural word endings.
+    hangover = 3
+    keep = active.copy()
+    for idx in np.where(active)[0]:
+        lo = max(0, idx - hangover)
+        hi = min(len(keep), idx + hangover + 1)
+        keep[lo:hi] = True
+
+    sample_mask = np.zeros(len(y), dtype=np.float64)
+    for idx, is_speech in enumerate(keep):
+        if is_speech:
+            start = idx * hop_len
+            end = min(len(y), start + frame_len)
+            sample_mask[start:end] = 1.0
+
+    # Smooth transitions over ~10 ms to avoid clicking at gate edges.
+    fade_len = max(8, int(0.010 * sr))
+    if fade_len > 1 and len(sample_mask) > fade_len:
+        kernel = np.ones(fade_len, dtype=np.float64) / fade_len
+        sample_mask = np.convolve(sample_mask, kernel, mode="same")
+
+    return y * sample_mask
 
 
 def detect_voice_activity(
     y: np.ndarray,
     sr: int,
+    close_mic_only: bool = False,
     frame_sec: float = 0.030,
     hop_sec: float = 0.020,
 ) -> tuple[bool, float]:
@@ -339,12 +398,15 @@ def detect_voice_activity(
     upper_rms = float(np.percentile(rms_frames, 90))
     speech_snr = upper_rms / max(noise_rms, 1e-5)
 
+    min_upper_rms = 0.018 if close_mic_only else 2e-3
+    min_snr = 2.6 if close_mic_only else 1.8
+
     # Background-only recordings often have a flat RMS profile. Requiring a clear
-    # peak over the low-level noise floor prevents such recordings from passing.
+    # peak over the low-level noise floor prevents distant/outside audio from passing.
     threshold = max(noise_rms * 2.2, median_rms * 0.18, 1e-4)
-    if upper_rms < max(noise_rms * 2.0, 2e-3):
+    if upper_rms < max(noise_rms * 2.0, min_upper_rms):
         return False, 0.0
-    if speech_snr < 1.8:
+    if speech_snr < min_snr:
         return False, 0.0
 
     active = rms_frames >= threshold
@@ -390,19 +452,25 @@ def detect_voice_activity(
     voiced_ratio = float(voiced_count / evaluated_frames)
     spectral_voice_ratio = float(spectral_voice_count / evaluated_frames)
 
+    min_active_duration = 0.40 if close_mic_only else 0.35
+    min_voiced_ratio = 0.40 if close_mic_only else 0.35
+    min_spectral_ratio = 0.60 if close_mic_only else 0.55
+
     # Require sustained, close, pitch-like energy rather than clicks or broadband noise.
     return bool(
-        active_duration >= 0.35
+        active_duration >= min_active_duration
         and active_ratio >= 0.18
-        and voiced_ratio >= 0.35
-        and spectral_voice_ratio >= 0.55
+        and voiced_ratio >= min_voiced_ratio
+        and spectral_voice_ratio >= min_spectral_ratio
     ), voiced_ratio
 
 
 def load_and_trim_audio(
-    source: AudioSource, filename: str | None = None
+    source: AudioSource,
+    filename: str | None = None,
+    close_mic_only: bool = False,
 ) -> tuple[int, np.ndarray, np.ndarray]:
-    """Validate audio, detect speech, and trim silence without noise cancellation."""
+    """Validate audio, suppress background noise, isolate close-mic speech, and trim silence."""
     sr, y = _read_wav_mono(source, filename=filename)
 
     raw_duration = len(y) / sr
@@ -416,24 +484,41 @@ def load_and_trim_audio(
 
     overall_rms = float(np.sqrt(np.mean(y**2)))
     peak_amp = float(np.max(np.abs(y)))
-    # Reject recordings that contain only tiny capture noise. Feature extraction
-    # normalizes volume, so without this check near-silence can look like speech.
-    if peak_amp < 5e-3 or overall_rms < 1e-3:
+    min_peak = 0.05 if close_mic_only else 5e-3
+    min_rms = 0.008 if close_mic_only else 1e-3
+
+    # Reject recordings that contain only distant/outside noise or capture silence.
+    if peak_amp < min_peak or overall_rms < min_rms:
+        if close_mic_only:
+            raise AudioValidationError(
+                "No close-range voice detected. Distant/outside audio was ignored — "
+                "please speak very close to the microphone and record again."
+            )
         raise AudioValidationError(
             "No voice detected. The recording is silent or too quiet. "
             "Please speak closer to the microphone and record again."
         )
 
-    y_trimmed = trim_silence(y, sr)
+    # Remove low-frequency rumble, outside hiss, and stationary ambient noise,
+    # then gate out background sounds quieter than the primary close speaker.
+    y_clean = reduce_background_noise(y, sr)
+    y_gated = gate_close_speaker(y_clean, sr, close_mic_only=close_mic_only)
+
+    y_trimmed = trim_silence(y_gated, sr)
     trimmed_duration = len(y_trimmed) / sr
     if trimmed_duration < 0.25:
         raise AudioValidationError(
-            f"After trimming silence, only {trimmed_duration:.2f}s of speech remained. "
-            "Please record or upload a clearer, longer voice clip."
+            f"After filtering background audio, only {trimmed_duration:.2f}s of close speech remained. "
+            "Please speak closer to the microphone."
         )
 
-    has_voice, _ = detect_voice_activity(y_trimmed, sr)
+    has_voice, _ = detect_voice_activity(y_trimmed, sr, close_mic_only=close_mic_only)
     if not has_voice:
+        if close_mic_only:
+            raise AudioValidationError(
+                "No close-range voice detected. Outside/background audio was ignored — "
+                "please speak clearly and very close to the microphone."
+            )
         raise AudioValidationError(
             "No voice detected. Please speak clearly and reduce background noise."
         )
@@ -521,7 +606,10 @@ def _extract_pitch_stats(y: np.ndarray, sr: int) -> dict[str, float]:
 
 
 def extract_features_from_array(
-    y_trimmed: np.ndarray, sr: int, n_mfcc: int = 13
+    y_trimmed: np.ndarray,
+    sr: int,
+    n_mfcc: int = 13,
+    close_mic_only: bool = False,
 ) -> dict[str, float]:
     """Extract volume-normalized MFCCs, pitch, spectral centroid, and energy dynamics."""
     if y_trimmed.size == 0:
@@ -529,16 +617,18 @@ def extract_features_from_array(
 
     raw_peak = float(np.max(np.abs(y_trimmed)))
     raw_rms = float(np.sqrt(np.mean(y_trimmed**2)))
-    if raw_peak < 5e-3 or raw_rms < 1e-3:
+    min_peak = 0.04 if close_mic_only else 4e-3
+    min_rms = 0.006 if close_mic_only else 8e-4
+    if raw_peak < min_peak or raw_rms < min_rms:
         raise AudioValidationError(
-            "No voice detected. The recording is silent or too quiet. "
-            "Please speak closer to the microphone and record again."
+            "No close-range voice detected. Outside/background audio was ignored — "
+            "please speak very close to the microphone and record again."
         )
 
-    has_voice, _ = detect_voice_activity(y_trimmed, sr)
+    has_voice, _ = detect_voice_activity(y_trimmed, sr, close_mic_only=close_mic_only)
     if not has_voice:
         raise AudioValidationError(
-            "No voice detected. Please record a clear voice clip and try again."
+            "No close-range voice detected. Please speak clearly and very close to the microphone."
         )
 
     # Peak-normalize after voice validation so near-silence cannot become a strong prediction.
@@ -603,8 +693,15 @@ def extract_features_from_array(
 
 
 def extract_features(
-    source: AudioSource, n_mfcc: int = 13, filename: str | None = None
+    source: AudioSource,
+    n_mfcc: int = 13,
+    filename: str | None = None,
+    close_mic_only: bool = False,
 ) -> dict[str, float]:
-    """Full shared pipeline: decode, validate, trim silence, and extract MFCC/pitch/energy features."""
-    sr, _, y_trimmed = load_and_trim_audio(source, filename=filename)
-    return extract_features_from_array(y_trimmed, sr, n_mfcc=n_mfcc)
+    """Full shared pipeline: decode, filter outside noise, trim, and extract features."""
+    sr, _, y_trimmed = load_and_trim_audio(
+        source, filename=filename, close_mic_only=close_mic_only
+    )
+    return extract_features_from_array(
+        y_trimmed, sr, n_mfcc=n_mfcc, close_mic_only=close_mic_only
+    )
