@@ -14,7 +14,7 @@ import numpy as np
 from scipy.fft import dct
 from scipy.io import wavfile
 from scipy.io.wavfile import WavFileWarning
-from scipy.signal import stft
+from scipy.signal import butter, istft, resample_poly, sosfiltfilt, stft
 
 AudioSource = Union[str, Path, bytes, BinaryIO]
 
@@ -157,6 +157,17 @@ def _read_wav_mono(
     return int(sr), y
 
 
+def encode_mono_wav(y: np.ndarray, sr: int) -> bytes:
+    """Encode a float waveform as 16-bit mono WAV bytes for browser playback."""
+    peak = float(np.max(np.abs(y))) if y.size else 0.0
+    if peak > 1e-8:
+        y = y / peak
+    pcm = np.clip(y * 32767.0, -32768.0, 32767.0).astype(np.int16)
+    output = io.BytesIO()
+    wavfile.write(output, sr, pcm)
+    return output.getvalue()
+
+
 def trim_silence(
     y: np.ndarray,
     sr: int,
@@ -189,10 +200,209 @@ def trim_silence(
     return y[start_sample:end_sample]
 
 
+def select_loudest_window(
+    y: np.ndarray,
+    sr: int,
+    max_seconds: float = 30.0,
+) -> np.ndarray:
+    """Keep a bounded window around the loudest part of a long recording."""
+    max_seconds = max(3.0, max_seconds)
+    max_samples = int(max_seconds * sr)
+    if len(y) <= max_samples:
+        return y
+
+    block_len = max(1, int(sr))
+    n_blocks = len(y) // block_len
+    if n_blocks < 1:
+        return y[:max_samples]
+
+    block_rms = np.array(
+        [
+            np.sqrt(np.mean(y[i * block_len : (i + 1) * block_len] ** 2))
+            for i in range(n_blocks)
+        ],
+        dtype=np.float64,
+    )
+    loudest_block = int(np.argmax(block_rms))
+    target_center = (loudest_block + 0.5) * block_len
+    start = int(max(0, target_center - max_samples / 2))
+    end = min(len(y), start + max_samples)
+    start = max(0, end - max_samples)
+    return y[start:end]
+
+
+def reduce_background_noise(y: np.ndarray, sr: int) -> np.ndarray:
+    """Apply adaptive Wiener-style spectral cancellation for stationary noise."""
+    if len(y) < max(256, int(0.05 * sr)):
+        return y
+
+    y = np.asarray(y, dtype=np.float64)
+    y = y - float(np.mean(y))
+
+    # Remove mains hum and very-low-frequency rumble before spectral subtraction.
+    if sr >= 2000:
+        highpass = butter(
+            2,
+            70.0,
+            btype="highpass",
+            fs=sr,
+            output="sos",
+        )
+        y = sosfiltfilt(highpass, y)
+
+    nperseg = 512 if sr >= 16000 else 256
+    noverlap = nperseg // 2
+    freqs, _, spectrum = stft(
+        y,
+        fs=sr,
+        window="hann",
+        nperseg=nperseg,
+        noverlap=noverlap,
+        nfft=nperseg,
+        boundary=None,
+    )
+
+    magnitude = np.abs(spectrum)
+    magnitude_power = magnitude**2
+    frame_rms = np.sqrt(np.mean(magnitude_power, axis=0) + 1e-12)
+    noise_frame_count = max(1, int(np.ceil(len(frame_rms) * 0.25)))
+    noise_frames = np.argsort(frame_rms)[:noise_frame_count]
+    noise_spectrum = np.mean(magnitude_power[:, noise_frames], axis=1)
+
+    noise_estimate = np.maximum(noise_spectrum[:, None] * 1.25, 1e-12)
+    snr = np.maximum(magnitude_power - noise_estimate, 0.0) / (noise_estimate + 1e-12)
+    gain = snr / (snr + 1.0)
+    gain = np.maximum(gain, 0.08)
+
+    # Speech-like information is concentrated mostly between 70 Hz and 4 kHz.
+    # Removing energy outside that band is especially useful for TV/fan hum.
+    voice_band = (freqs >= 70.0) & (freqs <= 4000.0)
+    gain[~voice_band, :] = np.minimum(gain[~voice_band, :], 0.08)
+
+    # Smooth gain changes to reduce audible pumping and musical noise.
+    for frame_idx in range(1, gain.shape[1]):
+        gain[:, frame_idx] = (
+            0.35 * gain[:, frame_idx - 1]
+            + 0.65 * gain[:, frame_idx]
+        )
+
+    cleaned_spectrum = spectrum * gain
+
+    _, cleaned = istft(
+        cleaned_spectrum,
+        fs=sr,
+        window="hann",
+        nperseg=nperseg,
+        noverlap=noverlap,
+        nfft=nperseg,
+        boundary=True,
+    )
+    cleaned = np.asarray(cleaned[: len(y)], dtype=np.float64)
+    if cleaned.size < len(y):
+        cleaned = np.pad(cleaned, (0, len(y) - cleaned.size))
+
+    cleaned_peak = float(np.max(np.abs(cleaned)))
+    if cleaned_peak > 1e-8:
+        return cleaned / max(1.0, cleaned_peak)
+    return np.zeros_like(y)
+
+
+def detect_voice_activity(
+    y: np.ndarray,
+    sr: int,
+    frame_sec: float = 0.030,
+    hop_sec: float = 0.020,
+) -> tuple[bool, float]:
+    """Detect speech-like active frames and return the active-frame ratio."""
+    vad_sr = 8000
+    if sr > vad_sr:
+        y = resample_poly(y, vad_sr, sr)
+        sr = vad_sr
+    elif sr < 8000:
+        return False, 0.0
+
+    frame_len = max(64, int(frame_sec * sr))
+    hop_len = max(32, int(hop_sec * sr))
+    if len(y) < frame_len:
+        return False, 0.0
+
+    starts = range(0, len(y) - frame_len + 1, hop_len)
+    rms_frames = np.array(
+        [np.sqrt(np.mean(y[s : s + frame_len] ** 2)) for s in starts],
+        dtype=np.float64,
+    )
+    if rms_frames.size == 0:
+        return False, 0.0
+
+    noise_rms = float(np.percentile(rms_frames, 20))
+    median_rms = float(np.percentile(rms_frames, 50))
+    upper_rms = float(np.percentile(rms_frames, 90))
+    speech_snr = upper_rms / max(noise_rms, 1e-5)
+
+    # Background-only recordings often have a flat RMS profile. Requiring a clear
+    # peak over the low-level noise floor prevents such recordings from passing.
+    threshold = max(noise_rms * 2.2, median_rms * 0.18, 1e-4)
+    if upper_rms < max(noise_rms * 2.0, 2e-3):
+        return False, 0.0
+    if speech_snr < 1.8:
+        return False, 0.0
+
+    active = rms_frames >= threshold
+    active_ratio = float(np.mean(active))
+    active_duration = active_ratio * (len(rms_frames) * hop_len / sr)
+
+    voiced_count = 0
+    spectral_voice_count = 0
+    active_indices: list[int] = []
+    window = np.hanning(frame_len)
+    min_lag = max(1, int(sr / 400.0))
+    max_lag = min(frame_len - 1, int(sr / 65.0))
+    if max_lag > min_lag:
+        active_indices = [idx for idx, value in enumerate(active) if value]
+        # Sampling the active frames keeps detection fast on long recordings.
+        if len(active_indices) > 600:
+            active_indices = active_indices[:: max(1, len(active_indices) // 600)]
+
+        for idx in active_indices:
+            if not active[idx]:
+                continue
+            start = idx * hop_len
+            frame = (y[start : start + frame_len] - np.mean(y[start : start + frame_len])) * window
+            autocorr = np.correlate(frame, frame, mode="full")[frame_len - 1 :]
+            if autocorr[0] <= 1e-10:
+                continue
+            norm_ac = autocorr / autocorr[0]
+            search = norm_ac[min_lag : max_lag + 1]
+            if search.size and float(np.max(search)) >= 0.45:
+                voiced_count += 1
+
+            spectrum = np.abs(np.fft.rfft(frame))
+            spectrum_power = spectrum**2 + 1e-12
+            spectrum_sum = float(np.sum(spectrum_power))
+            if spectrum_sum > 1e-10:
+                freqs = np.fft.rfftfreq(frame_len, d=1.0 / sr)
+                voice_band = (freqs >= 80.0) & (freqs <= 3400.0)
+                voice_energy_ratio = float(np.sum(spectrum_power[voice_band]) / spectrum_sum)
+                if voice_energy_ratio >= 0.55:
+                    spectral_voice_count += 1
+
+    evaluated_frames = max(1, len(active_indices))
+    voiced_ratio = float(voiced_count / evaluated_frames)
+    spectral_voice_ratio = float(spectral_voice_count / evaluated_frames)
+
+    # Require sustained, close, pitch-like energy rather than clicks or broadband noise.
+    return bool(
+        active_duration >= 0.35
+        and active_ratio >= 0.18
+        and voiced_ratio >= 0.35
+        and spectral_voice_ratio >= 0.55
+    ), voiced_ratio
+
+
 def load_and_trim_audio(
     source: AudioSource, filename: str | None = None
 ) -> tuple[int, np.ndarray, np.ndarray]:
-    """Validate, load, and trim silence. Returns (sr, raw_y, trimmed_y)."""
+    """Validate audio, detect speech, and trim silence without noise cancellation."""
     sr, y = _read_wav_mono(source, filename=filename)
 
     raw_duration = len(y) / sr
@@ -201,11 +411,17 @@ def load_and_trim_audio(
             f"Audio is too short ({raw_duration:.2f}s). Please provide at least 0.3 seconds of speech."
         )
 
+    # Do not spend feature-extraction time on very long recordings.
+    y = select_loudest_window(y, sr, max_seconds=30.0)
+
     overall_rms = float(np.sqrt(np.mean(y**2)))
     peak_amp = float(np.max(np.abs(y)))
-    if peak_amp < 1e-4 or overall_rms < 1e-4:
+    # Reject recordings that contain only tiny capture noise. Feature extraction
+    # normalizes volume, so without this check near-silence can look like speech.
+    if peak_amp < 5e-3 or overall_rms < 1e-3:
         raise AudioValidationError(
-            "Audio appears to be silent. Please record or upload audible speech."
+            "No voice detected. The recording is silent or too quiet. "
+            "Please speak closer to the microphone and record again."
         )
 
     y_trimmed = trim_silence(y, sr)
@@ -214,6 +430,12 @@ def load_and_trim_audio(
         raise AudioValidationError(
             f"After trimming silence, only {trimmed_duration:.2f}s of speech remained. "
             "Please record or upload a clearer, longer voice clip."
+        )
+
+    has_voice, _ = detect_voice_activity(y_trimmed, sr)
+    if not has_voice:
+        raise AudioValidationError(
+            "No voice detected. Please speak clearly and reduce background noise."
         )
 
     return sr, y, y_trimmed
@@ -302,7 +524,24 @@ def extract_features_from_array(
     y_trimmed: np.ndarray, sr: int, n_mfcc: int = 13
 ) -> dict[str, float]:
     """Extract volume-normalized MFCCs, pitch, spectral centroid, and energy dynamics."""
-    # Peak-normalize after silence check/trimming so mic gain or MP3 volume does not bias predictions
+    if y_trimmed.size == 0:
+        raise AudioValidationError("No voice detected. The recording is empty.")
+
+    raw_peak = float(np.max(np.abs(y_trimmed)))
+    raw_rms = float(np.sqrt(np.mean(y_trimmed**2)))
+    if raw_peak < 5e-3 or raw_rms < 1e-3:
+        raise AudioValidationError(
+            "No voice detected. The recording is silent or too quiet. "
+            "Please speak closer to the microphone and record again."
+        )
+
+    has_voice, _ = detect_voice_activity(y_trimmed, sr)
+    if not has_voice:
+        raise AudioValidationError(
+            "No voice detected. Please record a clear voice clip and try again."
+        )
+
+    # Peak-normalize after voice validation so near-silence cannot become a strong prediction.
     peak = float(np.max(np.abs(y_trimmed)))
     y_norm = y_trimmed / peak if peak > 1e-8 else y_trimmed
 

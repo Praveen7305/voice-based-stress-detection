@@ -4,16 +4,15 @@ import io
 from pathlib import Path
 
 import joblib
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
 
 from features import (
     AudioValidationError,
-    _read_wav_mono,
     decode_to_wav_bytes,
-    extract_features,
+    extract_features_from_array,
+    load_and_trim_audio,
 )
 
 PROJECT_DIR = Path(__file__).parent
@@ -25,23 +24,13 @@ st.set_page_config(
     layout="centered",
 )
 
-
 @st.cache_resource
 def load_model_artifact(model_path: Path, mtime: float) -> dict:
     return joblib.load(model_path)
-
-
-def plot_waveform(y: np.ndarray, sr: int) -> plt.Figure:
-    time_axis = np.linspace(0, len(y) / sr, num=len(y))
-    fig, ax = plt.subplots(figsize=(8, 2.5))
-    ax.plot(time_axis, y, linewidth=0.8, color="#2563eb")
-    ax.set_title("Audio Waveform")
-    ax.set_xlabel("Time (seconds)")
-    ax.set_ylabel("Amplitude")
-    ax.set_ylim(-1.05, 1.05)
-    ax.grid(alpha=0.25)
-    fig.tight_layout()
-    return fig
+@st.cache_data(show_spinner=False)
+def prepare_audio(wav_bytes: bytes, audio_name: str) -> tuple[int, np.ndarray]:
+    sr, _, y_voice = load_and_trim_audio(io.BytesIO(wav_bytes), filename=audio_name)
+    return sr, y_voice
 
 
 def main() -> None:
@@ -65,7 +54,7 @@ def main() -> None:
         return
 
     artifact = load_model_artifact(MODEL_PATH, MODEL_PATH.stat().st_mtime)
-    model = artifact["model"]
+    model = artifact["model"]   
     feature_names = artifact["feature_names"]
     class_labels = artifact["class_labels"]
 
@@ -94,36 +83,47 @@ def main() -> None:
 
     if audio_bytes is None:
         return
-
-    st.subheader(f"Preview: `{audio_name}`")
+    if len(audio_bytes) < 100:
+        st.error("**No voice detected.** The selected recording is empty.")
+        return
 
     try:
         wav_bytes = decode_to_wav_bytes(audio_bytes, filename=audio_name)
-        sr, y_raw = _read_wav_mono(io.BytesIO(wav_bytes))
+        sr, y_voice = prepare_audio(wav_bytes, audio_name)
     except AudioValidationError as err:
-        st.error(f"Invalid audio: {err}")
+        message = str(err)
+        if (
+            "voice" in message.lower()
+            or "silent" in message.lower()
+            or "empty" in message.lower()
+            or "too short" in message.lower()
+            or "could not read" in message.lower()
+            or "valid audio" in message.lower()
+        ):
+            st.error(
+                "**No voice detected.** "
+                "Please record or upload audible close-range speech."
+            )
+        else:
+            st.error(message)
         return
-
-    st.audio(wav_bytes, format="audio/wav")
-    fig = plot_waveform(y_raw, sr)
-    st.pyplot(fig)
-    plt.close(fig)
 
     if st.button("Analyze", type="primary"):
         try:
-            feats = extract_features(io.BytesIO(wav_bytes))
+            feats = extract_features_from_array(y_voice, sr)
         except AudioValidationError as err:
-            st.warning(f"Cannot analyze audio: {err}")
+            st.error(f"No voice detected: {err}")
             return
 
         X_input = pd.DataFrame([feats])[feature_names]
         probs = model.predict_proba(X_input)[0]
-        pred_idx = int(np.argmax(probs))
-        label = class_labels[pred_idx]
+        pred_class = int(model.predict(X_input)[0])
+        pred_idx = int(np.flatnonzero(model.classes_ == pred_class)[0])
+        label = class_labels[pred_class]
         confidence = float(probs[pred_idx]) * 100.0
 
         st.subheader("Result")
-        if pred_idx == 1:
+        if pred_class == 1:
             st.error(f"**Prediction:** {label}  |  **Confidence:** {confidence:.1f}%")
         else:
             st.success(f"**Prediction:** {label}  |  **Confidence:** {confidence:.1f}%")
